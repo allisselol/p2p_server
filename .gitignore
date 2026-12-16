@@ -1,0 +1,7 @@
+*.o
+tracker
+peer
+*.part
+*.part.map
+*.log
+demo_run/
