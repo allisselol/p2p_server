@@ -5,3 +5,5 @@ peer
 *.part.map
 *.log
 demo_run/
+*.meta
+*.tmp

@@ -1,11 +1,11 @@
 // Трекер: хранит таблицу "файл -> кто его раздаёт". Сами файлы не хранит.
 // Многопоточный: один поток на клиента (как server.c с занятий).
 // Сборка: make
-// Запуск: ./tracker [порт]          (по умолчанию 9000)
+// Запуск: ./tracker [-p порт] [-l журнал]   (по умолчанию 9000 и tracker.log)
 //
 // Протокол (одна команда - одна строка, конец строки '\n'):
-//   ANNOUNCE <имя> <размер> <хеш> <порт>  -> OK | ERR <причина>
-//   GET <имя>                             -> FILE <размер> <хеш> <N>, затем N строк "ip порт" | NOFILE
+//   ANNOUNCE <имя> <размер> <хеш> <порт> [<кусок> [<хеш_метафайла>]] -> OK | ERR <причина>
+//   GET <имя>  -> FILE <размер> <хеш> <N> <кусок> <хеш_метафайла или ->, затем N строк "ip порт" | NOFILE
 //   LIST                                  -> FILES <N>, затем N строк "имя размер число_раздающих"
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -27,6 +27,7 @@
 #define MAX_FILES 64            // ограничение таблицы (ФТ-5)
 #define MAX_PEERS 32            // раздающих на один файл
 #define CLIENT_TIMEOUT 30       // сек. без команд - отключаем клиента
+#define LOG_FILE "tracker.log"
 #define REPLY_MAX 16384        // хватает на LIST при полной таблице
 
 struct peer_addr {
@@ -38,6 +39,8 @@ struct file_entry {
     int used;
     char name[NAME_MAX_LEN + 1];
     uint64_t size;
+    uint64_t piece;             // размер куска (М1.1) - от первого объявившего
+    char meta_hash[HASH_HEX_LEN + 1];   // хеш метафайла (М2.1), "-" - нет
     char hash[HASH_HEX_LEN + 1];
     struct peer_addr peers[MAX_PEERS];
     int npeers;
@@ -63,6 +66,7 @@ static struct file_entry *find_file(const char *name) {
 
 // Добавляет запись "пир ip:port раздаёт файл". Возврат: строка ответа.
 static const char *table_announce(const char *name, uint64_t size, const char *hash,
+                                  uint64_t piece, const char *meta_hash,
                                   const char *ip, unsigned short port) {
     const char *reply = "OK\n";
     pthread_mutex_lock(&table_lock);
@@ -78,6 +82,14 @@ static const char *table_announce(const char *name, uint64_t size, const char *h
         f->used = 1;
         snprintf(f->name, sizeof f->name, "%s", name);
         f->size = size;
+        // Размер куска запоминаем от первого объявившего. Другие раздающие
+        // могут объявить другой -s - это не конфликт: качающий всё равно
+        // просит куски того размера, что выдал трекер, а раздающий умеет
+        // отдавать куски любого размера
+        f->piece = piece;
+        // Хеш метафайла - тоже от первого: по нему качающий проверит
+        // метафайл, полученный от любого раздающего (М2.1)
+        snprintf(f->meta_hash, sizeof f->meta_hash, "%s", meta_hash);
         snprintf(f->hash, sizeof f->hash, "%s", hash);
     } else if (f->size != size || strcmp(f->hash, hash) != 0) {
         // То же имя, но другой файл (ФТ-6)
@@ -107,8 +119,8 @@ static void table_get(const char *name, char *buf, size_t max) {
     if (f == NULL) {
         snprintf(buf, max, "NOFILE\n");
     } else {
-        size_t len = (size_t)snprintf(buf, max, "FILE %" PRIu64 " %s %d\n",
-                                      f->size, f->hash, f->npeers);
+        size_t len = (size_t)snprintf(buf, max, "FILE %" PRIu64 " %s %d %" PRIu64 " %s\n",
+                                      f->size, f->hash, f->npeers, f->piece, f->meta_hash);
         for (int i = 0; i < f->npeers && len < max; i++) {
             len += (size_t)snprintf(buf + len, max - len, "%s %hu\n",
                                     f->peers[i].ip, f->peers[i].port);
@@ -145,7 +157,9 @@ static void handle_command(struct client *c, char *line, char *reply, size_t max
         char *size_s = strtok_r(NULL, " ", &save);
         char *hash = strtok_r(NULL, " ", &save);
         char *port_s = strtok_r(NULL, " ", &save);
-        uint64_t size;
+        char *piece_s = strtok_r(NULL, " ", &save);     // М1.1, необязательный
+        char *meta_s = piece_s ? strtok_r(NULL, " ", &save) : NULL;   // М2.1, необязательный
+        uint64_t size, piece = PIECE_SIZE_DEFAULT;
         unsigned short port;
         if (!name || !size_s || !hash || !port_s || strtok_r(NULL, " ", &save)) {
             snprintf(reply, max, "ERR syntax\n");
@@ -157,11 +171,15 @@ static void handle_command(struct client *c, char *line, char *reply, size_t max
             snprintf(reply, max, "ERR hash\n");
         } else if (parse_port(port_s, &port) < 0) {
             snprintf(reply, max, "ERR port\n");
+        } else if (piece_s && (parse_u64(piece_s, &piece) < 0 || !valid_piece_size(piece))) {
+            snprintf(reply, max, "ERR piece\n");
+        } else if (meta_s && !valid_hash(meta_s)) {
+            snprintf(reply, max, "ERR meta\n");
         } else {
             // IP берём из соединения, а не из сообщения: так пир не может
             // объявить чужой адрес
-            snprintf(reply, max, "%s", table_announce(name, size, hash, c->ip, port));
-            printf("[A] %s:%hu раздаёт %s -> %s", c->ip, port, name, reply);
+            snprintf(reply, max, "%s", table_announce(name, size, hash, piece, meta_s ? meta_s : "-", c->ip, port));
+            log_info("[A] %s:%hu раздаёт %s -> %s", c->ip, port, name, reply);
         }
     } else if (strcmp(cmd, "GET") == 0) {
         char *name = strtok_r(NULL, " ", &save);
@@ -180,8 +198,8 @@ static void *client_thread(void *arg) {
     char line[LINE_MAX_LEN];
     char reply[REPLY_MAX];
 
-    printf("[+] %s:%hu подключился\n", c->ip, c->port);
-    if (set_timeout(c->fd, CLIENT_TIMEOUT) < 0) perror("setsockopt");
+    log_info("[+] %s:%hu подключился", c->ip, c->port);
+    if (set_timeout(c->fd, CLIENT_TIMEOUT) < 0) log_error("setsockopt: %m");
 
     // По одному соединению можно прислать много команд подряд
     for (;;) {
@@ -194,30 +212,50 @@ static void *client_thread(void *arg) {
         }
         handle_command(c, line, reply, sizeof reply);
         if (write_all(c->fd, reply, strlen(reply)) < 0) {
-            perror("write");
+            log_error("write: %m");
             break;
         }
     }
 
-    printf("[-] %s:%hu отключился\n", c->ip, c->port);
+    log_info("[-] %s:%hu отключился", c->ip, c->port);
     close(c->fd);
     free(c);
     return NULL;
 }
 
+static void usage(const char *prog) {
+    fprintf(stderr, "Использование: %s [-p порт] [-l журнал]\n"
+                    "  -p <порт>   порт трекера (по умолчанию %d)\n"
+                    "  -l <файл>   файл журнала (по умолчанию %s)\n",
+            prog, DEFAULT_PORT, LOG_FILE);
+    exit(1);
+}
+
 int main(int argc, char *argv[]) {
     unsigned short port = DEFAULT_PORT;
-    if (argc > 2 || (argc == 2 && parse_port(argv[1], &port) < 0)) {
-        fprintf(stderr, "Использование: %s [порт]\n", argv[0]);
-        return 1;
+    const char *log_path = LOG_FILE;
+
+    // Опции (М1.1)
+    int opt;
+    while ((opt = getopt(argc, argv, "p:l:")) != -1) {
+        switch (opt) {
+        case 'p': if (parse_port(optarg, &port) < 0) usage(argv[0]); break;
+        case 'l': log_path = optarg; break;
+        default:  usage(argv[0]);
+        }
     }
+    if (optind != argc) usage(argv[0]);
 
     signal(SIGPIPE, SIG_IGN);               // запись в закрытый сокет -> EPIPE, а не смерть процесса
-    setvbuf(stdout, NULL, _IOLBF, 0);       // построчный вывод, даже если stdout перенаправлен в файл
+
+    // Журнал (М1.5): в терминал и в файл (по умолчанию tracker.log)
+    char tag[32];
+    snprintf(tag, sizeof tag, "tracker:%hu", port);
+    if (log_init(log_path, tag) < 0) return 1;
 
     int srv = tcp_listen(port, BACKLOG);
     if (srv < 0) return 1;
-    printf("Трекер слушает порт %hu\n", port);
+    log_info("Трекер слушает порт %hu", port);
 
     for (;;) {
         struct sockaddr_in peer;
@@ -225,7 +263,7 @@ int main(int argc, char *argv[]) {
         int fd = accept(srv, (struct sockaddr *)&peer, &plen);
         if (fd < 0) {
             if (errno == EINTR) continue;
-            perror("accept");
+            log_error("accept: %m");
             continue;
         }
 
@@ -239,7 +277,7 @@ int main(int argc, char *argv[]) {
         pthread_t tid;
         int rc = pthread_create(&tid, NULL, client_thread, c);
         if (rc != 0) {
-            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+            log_error("pthread_create: %s", strerror(rc));
             close(fd);
             free(c);
             continue;
