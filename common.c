@@ -1,12 +1,9 @@
-// Общие функции трекера и пира. Стиль и write_all - как в примерах с занятий.
-#define _GNU_SOURCE
 #include "common.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <pthread.h>
@@ -19,8 +16,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-
-// ======================= Сеть =======================
 
 int write_all(int fd, const void *buf, size_t len) {
     const char *p = buf;
@@ -42,18 +37,16 @@ int read_all(int fd, void *buf, size_t len) {
         ssize_t n = read(fd, p, len);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return -1;                      // ошибка или таймаут (EAGAIN)
+            return -1; // ошибка или таймаут (EAGAIN)
         }
-        if (n == 0) return -1;              // собеседник закрыл соединение раньше времени
+        if (n == 0) return -1; // собеседник закрыл соединение раньше времени
         p += n;
         len -= (size_t)n;
     }
     return 0;
 }
 
-// Читаем по одному байту: медленно, но после строки в сокете не остаётся
-// "лишних" данных в нашем буфере - следом можно сразу делать read_all
-// для двоичных данных куска (ответ DATA <длина>).
+// читает по байту: после строки можно сразу read_all данных куска
 ssize_t read_line(int fd, char *buf, size_t max) {
     size_t len = 0;
     for (;;) {
@@ -64,14 +57,14 @@ ssize_t read_line(int fd, char *buf, size_t max) {
             return -1;
         }
         if (n == 0) {
-            if (len == 0) return 0;         // закрыли между строками - это нормально
-            return -1;                      // закрыли посреди строки
+            if (len == 0) return 0; // закрыли между строками - это нормально
+            return -1; // закрыли посреди строки
         }
         if (ch == '\n') break;
-        if (len + 1 >= max) return -1;      // слишком длинная строка - не доверяем
+        if (len + 1 >= max) return -1; // слишком длинная строка - не доверяем
         buf[len++] = ch;
     }
-    if (len > 0 && buf[len - 1] == '\r') len--;   // на случай nc / telnet
+    if (len > 0 && buf[len - 1] == '\r') len--; // на случай nc / telnet
     buf[len] = '\0';
     return (ssize_t)len;
 }
@@ -114,8 +107,7 @@ int tcp_connect(const char *ip, unsigned short port, int timeout_sec) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { log_error("socket: %m"); return -1; }
 
-    // В Linux SO_SNDTIMEO действует и на connect(), поэтому ставим таймаут заранее
-    if (set_timeout(fd, timeout_sec) < 0) { log_error("setsockopt: %m"); close(fd); return -1; }
+    if (set_timeout(fd, timeout_sec) < 0) { log_error("setsockopt: %m"); close(fd); return -1; } // в Linux таймаут действует и на connect
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
         log_error("connect: %m");
@@ -125,7 +117,7 @@ int tcp_connect(const char *ip, unsigned short port, int timeout_sec) {
     return fd;
 }
 
-// atoi не годится: "abc" -> 0, "99999" -> переполнение. Значениям из сети не доверяем.
+// atoi не годится: "abc" -> 0, переполнение не видно
 int parse_port(const char *s, unsigned short *out) {
     if (s == NULL || *s == '\0') return -1;
     char *end;
@@ -136,16 +128,13 @@ int parse_port(const char *s, unsigned short *out) {
     return 0;
 }
 
-// ============ Проверка значений из сети ============
-// Значениям из сети не доверяем.
-
 int valid_name(const char *s) {
     size_t len = strlen(s);
     if (len == 0 || len > NAME_MAX_LEN) return 0;
-    if (s[0] == '.') return 0;              // нет скрытым файлам, "." и ".."
+    if (s[0] == '.') return 0; // нет скрытым файлам, "." и ".."
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;   // '/' сюда не пройдёт
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0; // '/' сюда не пройдёт
     }
     return 1;
 }
@@ -158,26 +147,21 @@ int valid_hash(const char *s) {
     return 1;
 }
 
-int valid_piece_size(uint64_t v) {
+int valid_piece_size(unsigned long v) {
     return v >= PIECE_SIZE_MIN && v <= PIECE_SIZE_MAX;
 }
 
-int parse_u64(const char *s, uint64_t *out) {
-    // strtoull молча принимает "-1" и пробелы в начале, поэтому сначала
-    // проверяем, что строка начинается с цифры
-    if (s == NULL || !isdigit((unsigned char)s[0])) return -1;
+int parse_num(const char *s, unsigned long *out) {
+    if (s == NULL || !isdigit((unsigned char)s[0])) return -1; // strtoull молча принимает "-1" и пробелы
     char *end;
     errno = 0;
     unsigned long long v = strtoull(s, &end, 10);
     if (errno != 0 || *end != '\0') return -1;
-    *out = (uint64_t)v;
+    *out = (unsigned long)v;
     return 0;
 }
 
-// ===================== SHA-256 =====================
-// SHA-256 через libcrypto. Используем EVP-интерфейс: старые SHA256_Init/Update
-// в OpenSSL 3 помечены устаревшими и дают предупреждения при -Wall.
-
+// SHA-256 через EVP: старые SHA256_Init в OpenSSL 3 устарели
 
 static void to_hex(const unsigned char *bin, unsigned int len, char *out) {
     static const char digits[] = "0123456789abcdef";
@@ -200,8 +184,7 @@ int sha256_file(const char *path, char out[HASH_HEX_LEN + 1]) {
         return -1;
     }
 
-    // Файл может быть большим - читаем и хешируем порциями
-    char buf[65536];
+    char buf[65536]; // файл может быть большим - читаем порциями
     int rc = 0;
     for (;;) {
         ssize_t n = read(fd, buf, sizeof buf);
@@ -228,15 +211,12 @@ int sha256_file(const char *path, char out[HASH_HEX_LEN + 1]) {
 int sha256_buf(const void *buf, size_t len, char out[HASH_HEX_LEN + 1]) {
     unsigned char md[EVP_MAX_MD_SIZE];
     unsigned int md_len = 0;
-    // EVP_Digest - всё за один вызов: init + update + final
-    if (EVP_Digest(buf, len, md, &md_len, EVP_sha256(), NULL) != 1) return -1;
+    if (EVP_Digest(buf, len, md, &md_len, EVP_sha256(), NULL) != 1) return -1; // init + update + final за один вызов
     to_hex(md, md_len, out);
     return 0;
 }
 
-// ================= Метафайл: хеш каждого куска (М2.1) =================
-
-int build_meta(const char *path, uint64_t piece, char **meta, size_t *meta_len,
+int build_meta(const char *path, unsigned long piece, char **meta, size_t *meta_len,
                char file_hash[HASH_HEX_LEN + 1]) {
     *meta = NULL;
     int fd = open(path, O_RDONLY);
@@ -244,17 +224,15 @@ int build_meta(const char *path, uint64_t piece, char **meta, size_t *meta_len,
 
     struct stat st;
     if (fstat(fd, &st) < 0) { log_error("fstat: %m"); close(fd); return -1; }
-    uint64_t size = (uint64_t)st.st_size;
-    uint64_t npieces = (size + piece - 1) / piece;
+    unsigned long size = (unsigned long)st.st_size;
+    unsigned long npieces = (size + piece - 1) / piece;
     if (npieces > META_MAX_PIECES) {
-        log_error("%s: слишком много кусков (%" PRIu64 "), увеличьте размер куска", path, npieces);
+        log_error("%s: слишком много кусков (%lu), увеличьте размер куска", path, npieces);
         close(fd);
         return -1;
     }
 
-    // Первую строку допишем в конце, когда будет известен хеш файла;
-    // место под неё - с запасом
-    size_t hdr_max = 128;
+    size_t hdr_max = 128; // первую строку допишем в конце, когда будет хеш файла
     char *buf = malloc(hdr_max + npieces * META_LINE);
     char *data = malloc(piece);
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
@@ -262,17 +240,16 @@ int build_meta(const char *path, uint64_t piece, char **meta, size_t *meta_len,
     if (!buf || !data || !ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) goto out;
 
     char *p = buf + hdr_max;
-    for (uint64_t i = 0; i < npieces; i++) {
+    for (unsigned long i = 0; i < npieces; i++) {
         size_t want = (size - i * piece < piece) ? (size_t)(size - i * piece) : (size_t)piece;
         size_t got = 0;
-        while (got < want) {                // read может вернуть меньше - дочитываем
+        while (got < want) { // read может вернуть меньше - дочитываем
             ssize_t n = read(fd, data + got, want - got);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { log_error("%s: файл изменился во время чтения", path); goto out; }
             got += (size_t)n;
         }
-        // Один проход по файлу: кусок идёт и в хеш куска, и в хеш всего файла
-        if (sha256_buf(data, want, p) < 0) goto out;
+        if (sha256_buf(data, want, p) < 0) goto out; // один проход: и хеш куска, и хеш файла
         p[HASH_HEX_LEN] = '\n';
         p += META_LINE;
         if (EVP_DigestUpdate(ctx, data, want) != 1) goto out;
@@ -283,9 +260,8 @@ int build_meta(const char *path, uint64_t piece, char **meta, size_t *meta_len,
     if (EVP_DigestFinal_ex(ctx, md, &md_len) != 1) goto out;
     to_hex(md, md_len, file_hash);
 
-    // Теперь пишем первую строку и сдвигаем её вплотную к хешам кусков
-    char hdr[128];
-    int hl = snprintf(hdr, sizeof hdr, "P2PMETA %" PRIu64 " %" PRIu64 " %s\n", size, piece, file_hash);
+    char hdr[128]; // первая строка - вплотную к хешам кусков
+    int hl = snprintf(hdr, sizeof hdr, "P2PMETA %lu %lu %s\n", size, piece, file_hash);
     memmove(buf + hl, buf + hdr_max, npieces * META_LINE);
     memcpy(buf, hdr, (size_t)hl);
     *meta = buf;
@@ -301,10 +277,9 @@ out:
     return rc;
 }
 
-long meta_check(const char *meta, size_t len, uint64_t size, uint64_t piece,
+long meta_check(const char *meta, size_t len, unsigned long size, unsigned long piece,
                 const char *file_hash, char *file_hash_out) {
-    // Первая строка: "P2PMETA <размер> <кусок> <хеш>\n"
-    const char *nl = memchr(meta, '\n', len < 200 ? len : 200);
+    const char *nl = memchr(meta, '\n', len < 200 ? len : 200); // первая строка: P2PMETA <размер> <кусок> <хеш>
     if (nl == NULL) return -1;
     size_t hl = (size_t)(nl - meta) + 1;
 
@@ -316,17 +291,16 @@ long meta_check(const char *meta, size_t len, uint64_t size, uint64_t piece,
     char *size_s = strtok_r(NULL, " ", &save);
     char *piece_s = strtok_r(NULL, " ", &save);
     char *hash_s = strtok_r(NULL, " ", &save);
-    uint64_t m_size, m_piece;
+    unsigned long m_size, m_piece;
     if (!tag || strcmp(tag, "P2PMETA") != 0 || !size_s || !piece_s || !hash_s ||
-        strtok_r(NULL, " ", &save) || parse_u64(size_s, &m_size) < 0 ||
-        parse_u64(piece_s, &m_piece) < 0 || !valid_hash(hash_s)) return -1;
+        strtok_r(NULL, " ", &save) || parse_num(size_s, &m_size) < 0 ||
+        parse_num(piece_s, &m_piece) < 0 || !valid_hash(hash_s)) return -1;
     if (m_size != size || m_piece != piece) return -1;
     if (file_hash && strcmp(hash_s, file_hash) != 0) return -1;
 
-    // Дальше ровно по строке на кусок: 64 hex-символа и '\n'
-    uint64_t npieces = (size + piece - 1) / piece;
+    unsigned long npieces = (size + piece - 1) / piece; // дальше по строке на кусок
     if (npieces > META_MAX_PIECES || len != hl + npieces * META_LINE) return -1;
-    for (uint64_t i = 0; i < npieces; i++) {
+    for (unsigned long i = 0; i < npieces; i++) {
         const char *l = meta + hl + i * META_LINE;
         if (l[HASH_HEX_LEN] != '\n') return -1;
         for (int k = 0; k < HASH_HEX_LEN; k++)
@@ -336,15 +310,13 @@ long meta_check(const char *meta, size_t len, uint64_t size, uint64_t piece,
     return (long)hl;
 }
 
-// ===================== Журнал (М1.5) =====================
-
-static int log_fd = -1;                     // файл журнала, -1 - нет
+static int log_fd = -1; // файл журнала, -1 - нет
 static char log_tag[32] = "";
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
-static char status_line[256];               // текущая строка прогресса (М1.2)
+static char status_line[256]; // текущая строка прогресса (М1.2)
 static int status_on = 0;
 
-#define CLEAR_LINE "\r\033[K"              // в начало строки и стереть её (ANSI)
+#define CLEAR_LINE "\r\033[K" // в начало строки и стереть её (ANSI)
 
 int log_is_tty(void) {
     return isatty(STDERR_FILENO);
@@ -367,22 +339,19 @@ void log_status(const char *text) {
 int log_init(const char *path, const char *tag) {
     snprintf(log_tag, sizeof log_tag, "%s", tag);
     if (path == NULL) return 0;
-    // O_APPEND: каждый write дописывает в конец атомарно, поэтому несколько
-    // пиров могут писать в один журнал, и строки не перемешаются
-    log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644); // O_APPEND: строки нескольких процессов не перемешаются
     if (log_fd < 0) { perror(path); return -1; }
     return 0;
 }
 
 void log_msg(int level, const char *fmt, ...) {
     static const char *names[] = { "INFO ", "WARN ", "ERROR", "DEBUG" };
-    int saved = errno;                      // для %m: время и прочее могут испортить errno
+    int saved = errno; // для %m: время и прочее могут испортить errno
 
-    // Метка времени с миллисекундами: 2026-12-16 13:16:05.123
-    struct timespec ts;
+    struct timespec ts; // время с миллисекундами
     clock_gettime(CLOCK_REALTIME, &ts);
     struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);           // localtime_r, а не localtime: у нас потоки
+    localtime_r(&ts.tv_sec, &tm); // localtime_r, а не localtime: у нас потоки
 
     char line[1024];
     size_t len = strftime(line, sizeof line, "%Y-%m-%d %H:%M:%S", &tm);
@@ -395,17 +364,14 @@ void log_msg(int level, const char *fmt, ...) {
     int n = vsnprintf(line + len, sizeof line - len, fmt, ap);
     va_end(ap);
     if (n > 0) len += (size_t)n;
-    if (len > sizeof line - 2) len = sizeof line - 2;      // длинное сообщение обрезаем
-    while (len > 0 && line[len - 1] == '\n') len--;        // перевод строки ставим сами
+    if (len > sizeof line - 2) len = sizeof line - 2; // длинное сообщение обрезаем
+    while (len > 0 && line[len - 1] == '\n') len--; // перевод строки ставим сами
     line[len++] = '\n';
 
-    // Строка уходит одним write: потоки не разрывают строки друг друга
-    pthread_mutex_lock(&log_lock);
+    pthread_mutex_lock(&log_lock); // одна строка - один write
     if (level != L_DEBUG) {
         int fd = (level == L_INFO) ? STDOUT_FILENO : STDERR_FILENO;
-        // Если внизу висит строка прогресса - стираем её, печатаем сообщение
-        // и рисуем прогресс заново под ним
-        if (status_on) write_all(STDERR_FILENO, CLEAR_LINE, strlen(CLEAR_LINE));
+        if (status_on) write_all(STDERR_FILENO, CLEAR_LINE, strlen(CLEAR_LINE)); // стираем прогресс, печатаем, рисуем прогресс заново
         write_all(fd, line, len);
         if (status_on) write_all(STDERR_FILENO, status_line, strlen(status_line));
     }
